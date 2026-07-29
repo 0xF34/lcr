@@ -1,0 +1,154 @@
+# Unpack an uploaded zip and organize files into standard folders
+name: Unpack & organize project
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  unpack-and-organize:
+    name: Unpack and organize project files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install unzip
+        run: sudo apt-get update && sudo apt-get install -y unzip
+
+      - name: Find and extract ZIP
+        id: extract
+        run: |
+          set -euo pipefail
+          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n1 || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "No .zip found at repo root. Put your archive in the repo root and re-run." >&2
+            exit 1
+          fi
+          echo "Found archive: $ZIP_FILE"
+          rm -rf extracted
+          mkdir -p extracted
+          unzip -q "$ZIP_FILE" -d extracted
+          # If extraction created a single top-level directory, use it as ROOT, otherwise use extracted
+          ENTRIES=(extracted/*)
+          if [ ${#ENTRIES[@]} -eq 1 ] && [ -d "${ENTRIES[0]}" ]; then
+            ROOT="${ENTRIES[0]}"
+          else
+            ROOT="extracted"
+          fi
+          echo "root=$ROOT" >> $GITHUB_OUTPUT
+          echo "zip_name=$ZIP_FILE" >> $GITHUB_OUTPUT
+
+      - name: Create standard folders
+        run: |
+          set -euo pipefail
+          mkdir -p src src/components public prisma scripts styles app pages docs
+
+      - name: Heuristically move files into folders
+        run: |
+          set -euo pipefail
+          ROOT="${{ steps.extract.outputs.root }}"
+          echo "Organizing files from: $ROOT"
+
+          # Move known top-level directories if present
+          for d in src public prisma scripts app pages docs; do
+            if [ -d "$ROOT/$d" ]; then
+              echo "Syncing directory $ROOT/$d -> $d/"
+              rsync -a --remove-source-files "$ROOT/$d/" "$d/" || true
+              # remove empty dir
+              find "$ROOT/$d" -type f -maxdepth 0 -print -quit 2>/dev/null || rmdir -p "$ROOT/$d" 2>/dev/null || true
+            fi
+          done
+
+          # Move common config files to repo root
+          for f in package.json package-lock.json yarn.lock pnpm-lock.yaml bun.lock tsconfig.json tailwind.config.js tailwind.config.ts next.config.js next.config.ts README.md .env; do
+            if [ -f "$ROOT/$f" ]; then
+              echo "Moving $f to repo root"
+              mv -f "$ROOT/$f" .
+            fi
+          done
+
+          # Walk all files in the extracted root and classify by extension/pattern
+          find "$ROOT" -type f -print0 | while IFS= read -r -d '' file; do
+            rel=${file#"$ROOT"/}
+            ext="${file##*.}"
+            lower_ext=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
+
+            case "$lower_ext" in
+              ts|tsx|js|jsx|mjs|cjs)
+                # put code into src/ preserving subdirs
+                target="src/$(dirname "$rel")"
+                mkdir -p "$target"
+                cp -a "$file" "$target/"
+                ;;
+              css|scss|sass|pcss)
+                mkdir -p "src/styles/$(dirname "$rel")"
+                cp -a "$file" "src/styles/$(basename "$rel")"
+                ;;
+              png|jpg|jpeg|svg|webp|gif|ico|bmp|avif|woff|woff2|ttf|mp4|webm)
+                mkdir -p public/assets/$(dirname "$rel")
+                cp -a "$file" "public/assets/$(basename "$rel")"
+                ;;
+              md)
+                # Move README.md already handled; others -> docs/
+                if [ "$(basename "$rel")" = "README.md" ]; then
+                  cp -a "$file" "./README.md"
+                else
+                  mkdir -p docs/$(dirname "$rel")
+                  cp -a "$file" "docs/$(basename "$rel")"
+                fi
+                ;;
+              json)
+                # Avoid clobbering package.json already handled, else place in src/config
+                base=$(basename "$rel")
+                if [ "$base" = "package.json" ]; then
+                  cp -a "$file" "./$base"
+                else
+                  mkdir -p src/config/$(dirname "$rel")
+                  cp -a "$file" "src/config/$(basename "$rel")"
+                fi
+                ;;
+              *)
+                # fallback: keep original path if sensible, else put into src/misc
+                mkdir -p "src/misc/$(dirname "$rel")"
+                cp -a "$file" "src/misc/$(basename "$rel")"
+                ;;
+            esac
+          done
+
+          # If components directory exists inside src, ensure components folder; also try to detect component files and move them under src/components
+          find src -type f \( -iname '*component*.tsx' -o -iname '*component*.ts' -o -iname '*Component*.tsx' -o -iname 'components/*' \) -print0 | while IFS= read -r -d '' cfile; do
+            mkdir -p src/components
+            cp -a "$cfile" src/components/ 2>/dev/null || true
+          done
+
+      - name: Cleanup extracted and zip
+        run: |
+          set -euo pipefail
+          ZIP="${{ steps.extract.outputs.zip_name }}"
+          echo "Removing temporary extracted content and $ZIP"
+          rm -rf extracted || true
+          # remove zip since we've unpacked it
+          rm -f "$ZIP" || true
+
+      - name: Commit organized project (if changes)
+        env:
+          GIT_COMMITTER_NAME: "github-actions[bot]"
+          GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+        run: |
+          set -euo pipefail
+          git config user.name "$GIT_COMMITTER_NAME"
+          git config user.email "$GIT_COMMITTER_EMAIL"
+          git add -A
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Unpack and organize project from zip"
+            git push
+          fi
